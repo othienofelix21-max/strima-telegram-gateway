@@ -19,13 +19,14 @@ const request = (auth = headers, data = body) => new Request('https://function.e
 });
 const json = value => new Response(JSON.stringify(value), { status: 200 });
 
-function fakeSupabase({ allowed = true, free = false, staff = false, expires = '2023-11-14T23:13:20Z', url = 'https://cdn.example/movie/42' } = {}) {
+function fakeSupabase({ allowed = true, blocked = false, free = false, staff = false, expires = '2023-11-14T23:13:20Z', url = 'https://cdn.example/movie/42' } = {}) {
   const calls = [];
   const fetcher = async (urlString, options) => {
     const url = new URL(urlString);
     calls.push(url.pathname);
     assert.equal(options.headers.authorization, 'Bearer user-session');
     if (url.pathname === '/auth/v1/user') return json({ id });
+    if (url.pathname === '/rest/v1/profiles') return json([{ is_blocked: blocked }]);
     if (url.pathname === '/rest/v1/rpc/can_watch_episode') return json(allowed);
     if (url.pathname === '/rest/v1/episodes') return json([{ playback_url: urlValue, is_free: free, duration_minutes: 60, status: 'published' }]);
     if (url.pathname === '/rest/v1/rpc/is_staff') return json(staff);
@@ -76,8 +77,15 @@ test('a denied episode never returns or signs a video URL', async () => {
   const fake = fakeSupabase({ allowed: false });
   const result = await createPlaybackHandler(env, fake.fetcher, now)(request());
   assert.equal(result.status, 403);
-  assert.deepEqual(fake.calls, ['/auth/v1/user', '/rest/v1/rpc/can_watch_episode']);
+  assert.deepEqual(fake.calls, ['/auth/v1/user', '/rest/v1/profiles', '/rest/v1/rpc/can_watch_episode']);
   assert.ok(!JSON.stringify(await result.json()).includes('cdn.example'));
+});
+
+test('a blocked account cannot obtain a video URL even with a valid session', async () => {
+  const fake = fakeSupabase({ blocked: true });
+  const result = await createPlaybackHandler(env, fake.fetcher, now)(request());
+  assert.equal(result.status, 403);
+  assert.deepEqual(fake.calls, ['/auth/v1/user', '/rest/v1/profiles']);
 });
 
 test('a paid user receives a signed URL capped to subscription expiry', async () => {

@@ -86,6 +86,13 @@ export function createPlaybackHandler(env, fetcher = fetch, now = () => Date.now
         throw error;
       }
       if (!identity || !UUID.test(identity.id || '')) return reply(401, { error: 'Sign in to continue.' });
+      const profileQuery = new URLSearchParams({
+        id: 'eq.' + identity.id, select: 'is_blocked', limit: '1',
+      });
+      const profiles = await getJson(`/rest/v1/profiles?${profileQuery}`);
+      if (!Array.isArray(profiles) || profiles.length !== 1 || profiles[0].is_blocked !== false) {
+        return reply(403, { error: 'This account cannot access videos.' });
+      }
       const kind = payload.type;
       const argName = kind === 'movie' ? 'p_movie_id' : 'p_episode_id';
       const allowed = await getJson(`/rest/v1/rpc/can_watch_${kind}`, {
