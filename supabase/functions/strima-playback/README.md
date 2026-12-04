@@ -10,7 +10,7 @@ Required runtime variables: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `STRIMA_BUNNY_H
 node --test supabase/functions/strima-playback/handler.test.mjs
 ```
 
-Before any production cutover, the app must call this function and use its returned URL. The player must handle a URL expiring during playback by requesting a fresh one and resuming. Android playback, subscriber access, free content, expired users, and failures need end-to-end tests.
+Before any production cutover, the app must call this function and use its returned URL. A draft FlutterFlow custom action is included in `flutterflow/get_protected_playback_url.dart`; it has not been added to the live project or compiled. The player must handle a URL expiring during playback by requesting a fresh one and resuming. Android playback, subscriber access, free content, expired users, and failures need end-to-end tests.
 
 The current `/download/<id>` route provides another way to access media, and downloads and administration share the current CDN endpoint. A production rollout needs a server-authorized download flow, appropriate quota handling, and CDN rules or separated endpoints that preserve administration and health checks. All alternate public endpoints and old links need to be secured as part of the same cutover. The existing FlutterFlow app and older installed versions currently use unsigned links; turning on token authentication on their live CDN without an app migration would interrupt playback and downloads.
 
