@@ -214,3 +214,140 @@ async def download_movie(
         headers=headers,
         media_type=headers["Content-Type"],
     )
+
+
+# Separate, silent five-second preview media. Never return original movie bytes.
+import hashlib
+import json
+import os
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from uuid import UUID
+from fastapi.responses import FileResponse
+
+_PREVIEW_DIR = Path(tempfile.gettempdir()) / "strima-previews-v1"
+_PREVIEW_LOCK = asyncio.Lock()
+_PREVIEW_MAX_FILES = 128
+_PREVIEW_MAX_AGE = 24 * 3600
+_PREVIEW_EXTERNAL_HOSTS = {
+    "vz-9f5ac1de-75e.b-cdn.net", "vz-c52e2f69-1c6.b-cdn.net",
+    "othienofelixmovies.b-cdn.net", "interactive-examples.mdn.mozilla.net",
+    "test-videos.co.uk",
+}
+
+def _preview_movie_lookup(movie_id: UUID):
+    if not base.SUPABASE_URL or not base.SUPABASE_PUBLISHABLE_KEY:
+        raise HTTPException(503, "Preview catalog unavailable")
+    params = urllib.parse.urlencode({
+        "select": "id,status,telegram_channel_id,telegram_message_id,playback_url",
+        "id": f"eq.{movie_id}", "status": "eq.published", "limit": "1",
+    })
+    req = urllib.request.Request(
+        f"{base.SUPABASE_URL}/rest/v1/movies?{params}",
+        headers={"apikey": base.SUPABASE_PUBLISHABLE_KEY,
+                 "Authorization": f"Bearer {base.SUPABASE_PUBLISHABLE_KEY}",
+                 "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as response:
+            rows = json.load(response)
+    except Exception:
+        raise HTTPException(503, "Preview catalog unavailable")
+    if not isinstance(rows, list) or not rows:
+        raise HTTPException(404, "Movie unavailable")
+    row = rows[0]
+    if row.get("status") != "published":
+        raise HTTPException(404, "Movie unavailable")
+    url = urllib.parse.urlparse(row.get("playback_url") or "")
+    if row.get("telegram_channel_id") == base.TG_CHANNEL_ID and row.get("telegram_message_id"):
+        mid = int(row["telegram_message_id"])
+        if mid <= 0:
+            raise HTTPException(404, "Preview source unavailable")
+        return f"http://127.0.0.1:{base.PORT}/movie/{mid}"
+    if (url.scheme == "https" and url.hostname in _PREVIEW_EXTERNAL_HOSTS
+            and not url.username and not url.password
+            and url.port in (None, 443)
+            and url.path.lower().endswith((".mp4", ".webm", ".m3u8"))):
+        return url.geturl()
+    raise HTTPException(404, "Preview source unavailable")
+
+def _preview_prune():
+    now = time.time()
+    files = sorted(_PREVIEW_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
+    for f in files:
+        if now - f.stat().st_mtime > _PREVIEW_MAX_AGE:
+            f.unlink(missing_ok=True)
+    files = sorted(_PREVIEW_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
+    for f in files[:max(0, len(files) - _PREVIEW_MAX_FILES + 1)]:
+        f.unlink(missing_ok=True)
+
+async def _preview_generate(source: str, dest: Path):
+    work = dest.with_suffix(".tmp")
+    # A fast, silent H.264 MP4 with a hard time and byte limit. No client-provided URLs.
+    args = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-rw_timeout", "10000000", "-protocol_whitelist", "http,https,tcp,tls,crypto",
+        "-ss", "15", "-i", source, "-t", "5", "-map", "0:v:0", "-an",
+        "-vf", "scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27", "-pix_fmt", "yuv420p",
+        "-threads", "1", "-movflags", "+faststart", "-fs", "4194304",
+        "-f", "mp4", "-y", str(work),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=35)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
+        if proc.returncode != 0 or not work.exists() or work.stat().st_size < 1024:
+            raise HTTPException(503, "Preview temporarily unavailable")
+        # Validate the encoded clip; never serve an incomplete or oversized movie.
+        probe = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(work),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(probe.communicate(), timeout=5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if probe.returncode is None:
+                probe.kill()
+                await probe.wait()
+            raise
+        duration = float(out.strip())
+        if probe.returncode != 0 or not 4.5 <= duration <= 5.25 or work.stat().st_size > 4194304:
+            raise HTTPException(503, "Preview temporarily unavailable")
+        os.replace(work, dest)
+    except HTTPException:
+        raise
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        raise HTTPException(503, "Preview temporarily unavailable")
+    finally:
+        work.unlink(missing_ok=True)
+
+@app.api_route("/previews/{movie_id}.mp4", methods=["GET", "HEAD"])
+async def movie_preview(movie_id: UUID):
+    source = await asyncio.to_thread(_preview_movie_lookup, movie_id)
+    _PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(f"{movie_id}:{source}".encode()).hexdigest()
+    dest = _PREVIEW_DIR / f"{key}.mp4"
+    if not dest.exists():
+        # Serialize expensive work. Return a retryable response while busy; the artwork stays visible.
+        if _PREVIEW_LOCK.locked():
+            raise HTTPException(503, "Preview generator busy", headers={"Retry-After": "10"})
+        async with _PREVIEW_LOCK:
+            if not dest.exists():
+                _preview_prune()
+                await _preview_generate(source, dest)
+    return FileResponse(dest, media_type="video/mp4", headers={
+        "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+    })
