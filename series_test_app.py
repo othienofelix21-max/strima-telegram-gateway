@@ -1,6 +1,10 @@
 import asyncio
 import logging
+import json
 import re
+import urllib.parse
+import urllib.request
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import Header, Query
@@ -214,6 +218,169 @@ async def _find_tmdb_tv(series_title: str, season_number: int):
     return candidate, details, season_details
 
 
+
+def _episode_still_path(episode: dict) -> Optional[str]:
+    path = episode.get("still_path") if isinstance(episode, dict) else None
+    if isinstance(path, str) and re.fullmatch(r"/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)", path):
+        return path
+    return None
+
+
+def _episode_still_url(episode: dict) -> Optional[str]:
+    path = _episode_still_path(episode)
+    return f"https://image.tmdb.org/t/p/w780{path}" if path else None
+
+
+def _art_name(url):
+    return str(url or "").strip().split("?", 1)[0].rsplit("/", 1)[-1]
+
+
+def _inherited_art(episode, parent):
+    parent_names = {_art_name(parent.get(k)) for k in ("poster_url", "banner_url", "thumbnail_url")} - {""}
+    for field in ("poster_url", "thumbnail_url"):
+        url = str(episode.get(field) or "").strip()
+        if url and not re.match(r"^https?://(?:www\.)?placehold\.co/", url, re.I) and _art_name(url) not in parent_names:
+            return False
+    return True
+
+
+def _catalog_page_sync(table, fields, filters):
+    # Only read the catalog fields already exposed by published-content RLS.
+    params = {"select": fields, "status": "eq.published", **filters}
+    req = urllib.request.Request(
+        f"{base.SUPABASE_URL}/rest/v1/{table}?{urllib.parse.urlencode(params)}",
+        headers={"apikey": base.SUPABASE_PUBLISHABLE_KEY,
+                 "Authorization": f"Bearer {base.SUPABASE_PUBLISHABLE_KEY}",
+                 "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as response:
+        rows = json.load(response)
+    if not isinstance(rows, list):
+        raise RuntimeError("Unexpected catalog response")
+    return rows
+
+
+async def _catalog_rows(table, fields, extra_filters=None):
+    cursor = None
+    while True:
+        filters = {"order": "id.asc", "limit": 200, **(extra_filters or {})}
+        if cursor is not None:
+            filters["id"] = f"gt.{cursor}"
+        page = await asyncio.to_thread(_catalog_page_sync, table, fields, filters)
+        if not page:
+            return
+        for row in page:
+            yield row
+        next_cursor = page[-1]["id"]
+        if next_cursor == cursor:
+            raise RuntimeError("Catalog paging failed to advance")
+        cursor = next_cursor
+        if len(page) < 200:
+            return
+
+
+async def _repair_episode_stills_once():
+    parents = {row["id"]: row async for row in _catalog_rows(
+        "series", "id,tmdb_id,poster_url,banner_url,thumbnail_url", {"tmdb_id": "not.is.null"})}
+    seasons = {row["id"]: row async for row in _catalog_rows(
+        "seasons", "id,series_id,season_number")}
+    pending = {}
+    async for episode in _catalog_rows("episodes", "id,series_id,season_id,episode_number,poster_url,thumbnail_url"):
+        parent = parents.get(episode.get("series_id"))
+        season = seasons.get(episode.get("season_id"))
+        if not parent or not season or season.get("series_id") != episode.get("series_id"):
+            continue
+        if _inherited_art(episode, parent):
+            number = episode.get("episode_number")
+            if isinstance(number, int) and number > 0:
+                pending.setdefault(season["id"], set()).add(number)
+
+    count = 0
+    consecutive_errors = 0
+    for season_id, numbers in pending.items():
+        season = seasons[season_id]
+        parent = parents[season["series_id"]]
+        tmdb_id = int(parent["tmdb_id"])
+        season_number = int(season["season_number"])
+        try:
+            details = await metadata._tmdb_get(
+                f"/tv/{tmdb_id}/season/{season_number}",
+                {"language": metadata.TMDB_LANGUAGE})
+            if not isinstance(details, dict):
+                continue
+            stills = {}
+            for ep in details.get("episodes") or []:
+                if not isinstance(ep, dict):
+                    continue
+                number = ep.get("episode_number")
+                path = _episode_still_path(ep)
+                if isinstance(number, int) and number in numbers and path:
+                    stills[str(number)] = path
+            items = list(stills.items())
+            for offset in range(0, len(items), 300):
+                updated = await importer._rpc("strima_gateway_backfill_episode_stills_v1", {
+                    "p_admin_key": base.STRIMA_ADMIN_KEY,
+                    "p_series_id": parent["id"],
+                    "p_season_id": season_id,
+                    "p_tmdb_id": tmdb_id,
+                    "p_season_number": season_number,
+                    "p_stills": dict(items[offset:offset + 300]),
+                })
+                if isinstance(updated, int):
+                    count += updated
+            consecutive_errors = 0
+            await asyncio.sleep(0.3)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Don't print authorization headers, tokens, or video URLs.
+            log.warning("Episode still repair paused at TMDB %s season %s (%s)", tmdb_id, season_number, type(exc).__name__)
+            # A missing TMDB season must not block other series; repeated
+            # service/auth failures stop the pass until its normal retry.
+            if "TMDB HTTP 404" in str(exc):
+                await asyncio.sleep(0.3)
+                continue
+            consecutive_errors += 1
+            if consecutive_errors >= 3 or any(x in str(exc) for x in ("TMDB HTTP 401", "TMDB HTTP 403", "TMDB HTTP 429")):
+                raise
+            await asyncio.sleep(1)
+    log.info("Episode thumbnails: repaired %s published episodes across %s pending seasons", count, len(pending))
+
+
+async def _episode_still_repair_loop():
+    # Existing series import still runs normally; repair work never blocks startup.
+    await asyncio.sleep(15)
+    while True:
+        if (metadata.METADATA_PROVIDER == "tmdb" and metadata.TMDB_BEARER_TOKEN
+                and base.STRIMA_ADMIN_KEY and base.SUPABASE_URL and base.SUPABASE_PUBLISHABLE_KEY):
+            try:
+                await _repair_episode_stills_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Episode still repair will retry in one hour (%s)", type(exc).__name__)
+        else:
+            log.info("Episode still repair is waiting for existing gateway configuration")
+        await asyncio.sleep(3600)
+
+
+_original_lifespan = app.router.lifespan_context
+
+
+@asynccontextmanager
+async def _series_thumbnail_lifespan(application):
+    async with _original_lifespan(application):
+        task = asyncio.create_task(_episode_still_repair_loop(), name="strima-episode-stills")
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+app.router.lifespan_context = _series_thumbnail_lifespan
+
+
 async def _enrich_series_and_episode(
     registered: dict,
     episode_number: int,
@@ -275,6 +442,16 @@ async def _enrich_series_and_episode(
             episode_metadata = {}
 
     ep = episode_metadata if isinstance(episode_metadata, dict) else {}
+    episode_thumbnail = _episode_still_url(ep) or default_episode_thumbnail
+    # Do not replace existing published artwork during a metadata re-run.
+    # The guarded background repair corrects inherited artwork separately.
+    if registered.get("inserted") is not True and registered.get("episode_id"):
+        existing = await asyncio.to_thread(
+            _catalog_page_sync, "episodes", "id",
+            {"id": f"eq.{registered['episode_id']}", "limit": 1},
+        )
+        if existing:
+            episode_thumbnail = None
     await importer._rpc(
         "strima_gateway_update_episode_metadata_v1",
         {
@@ -282,8 +459,8 @@ async def _enrich_series_and_episode(
             "p_episode_id": registered.get("episode_id"),
             "p_title": str(ep.get("name") or "").strip() or None,
             "p_description": str(ep.get("overview") or "").strip() or None,
-            # STRIMA default: every episode uses the series banner/poster as its thumbnail.
-            "p_thumbnail_url": default_episode_thumbnail,
+            # Prefer the genuine image matched by TMDB season and episode number.
+            "p_thumbnail_url": episode_thumbnail,
             "p_duration_minutes": int(ep.get("runtime")) if ep.get("runtime") else None,
         },
     )
@@ -428,7 +605,7 @@ async def series_run_status(
         "worker": "STRIMA Series Worker",
         "source_channel": SERIES_SOURCE_TITLE,
         "size_limit": "unlimited",
-        "episode_thumbnail_default": "series_banner_or_poster",
+        "episode_thumbnail_default": "episode_still_then_series_art",
         "tmdb_enabled": metadata.METADATA_PROVIDER == "tmdb" and bool(metadata.TMDB_BEARER_TOKEN),
         "task_running": bool(TASK is not None and not TASK.done()),
         **STATE,
@@ -457,7 +634,7 @@ async def series_test_status(
         "ok": True,
         "worker": "STRIMA Series Worker",
         "size_limit": "unlimited",
-        "episode_thumbnail_default": "series_banner_or_poster",
+        "episode_thumbnail_default": "episode_still_then_series_art",
         "tmdb_enabled": metadata.METADATA_PROVIDER == "tmdb" and bool(metadata.TMDB_BEARER_TOKEN),
         "task_running": bool(TASK is not None and not TASK.done()),
         **STATE,

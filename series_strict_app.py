@@ -274,7 +274,7 @@ async def strict_status(
         "worker": "STRIMA Strict Series Batch",
         "source_channel": series.SERIES_SOURCE_TITLE,
         "size_limit": "unlimited",
-        "episode_thumbnail_default": "series_banner_or_poster",
+        "episode_thumbnail_default": "episode_still_then_series_art",
         "tmdb_episode_range_validation": True,
         "new_series_only": True,
         "task_running": _busy(),

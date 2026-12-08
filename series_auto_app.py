@@ -471,7 +471,7 @@ async def auto_series_batch_status(
         "worker": "STRIMA Safe Auto Series Batch",
         "source_channel": series.SERIES_SOURCE_TITLE,
         "size_limit": "unlimited",
-        "episode_thumbnail_default": "series_banner_or_poster",
+        "episode_thumbnail_default": "episode_still_then_series_art",
         "tmdb_enabled": series.metadata.METADATA_PROVIDER == "tmdb" and bool(series.metadata.TMDB_BEARER_TOKEN),
         "task_running": _busy(),
         **AUTO_STATE,
