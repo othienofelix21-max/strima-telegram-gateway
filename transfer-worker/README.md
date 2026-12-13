@@ -13,9 +13,9 @@ Before activation, the following work remains:
 
 - Connect a dedicated, always-running worker service and securely provision its
   Supabase service credential and the selected Bunny Stream library API key.
-- Apply and verify `worker_rpc.sql`; it is not yet applied to production.
-- Implement and test owner-controlled Start, including single-batch semantics
-  when continuous mode is off, and enforce any configured storage limit.
+- The owner-controlled Start and single-batch controls are available in
+  `worker_rpc.sql` and `transfer_control.sql`. A configured storage limit
+  blocks Start until enforcement is implemented.
 - Reconcile existing Bunny library videos with STRIMA records before starting
   bulk uploads. Title matching is a conservative warning, not proof of identity.
 - Test a short authorized video end to end, including interruption/resume.
@@ -35,3 +35,6 @@ Run the isolated orchestration tests with:
 ```sh
 python -m unittest -v test_transfer_worker.py
 ```
+
+`test_activation.sql` is a database fixture for use only inside a transaction
+that also applies both SQL files and is rolled back afterwards.
