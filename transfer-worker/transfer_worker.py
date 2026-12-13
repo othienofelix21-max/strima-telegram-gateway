@@ -153,7 +153,7 @@ class Worker:
         page = 1
         while page <= 20:
             async with self.http.get(f"{BUNNY}/library/{self.cfg.library_id}/videos",
-                    params={"page": page, "itemsPerPage": 100, "search": title},
+                    params={"page": page, "itemsPerPage": 100},
                     headers=self.bunny_headers(), allow_redirects=False) as response:
                 if response.status != 200:
                     raise RuntimeError("Could not check the Bunny library for duplicates.")
@@ -334,7 +334,9 @@ async def run() -> None:
     async with aiohttp.ClientSession(timeout=timeout) as client:
         worker = Worker(settings, client)
         app = web.Application()
-        app.router.add_get("/health", lambda request: web.json_response({"status": "running"}))
+        async def health(_request):
+            return web.json_response({"status": "running"})
+        app.router.add_get("/health", health)
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", settings.port).start()
