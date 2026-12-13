@@ -23,7 +23,6 @@ Before activation, the following work remains:
   reversible promotion of a verified Bunny copy. Until that is implemented,
   this worker sends a verified copy to **needs review** and does not alter
   the existing playback URL or video-asset records.
-- Confirm queue eligibility using the existing per-movie rights records.
 
 The worker needs server-side environment variables `SUPABASE_URL`,
 `SUPABASE_SERVICE_ROLE_KEY`, `BUNNY_STREAM_API_KEY`,
