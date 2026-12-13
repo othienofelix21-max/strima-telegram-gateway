@@ -1,0 +1,27 @@
+name: Build transfer worker
+
+on:
+  push:
+    branches:
+      - feature/telegram-bunny-transfer-worker
+    paths:
+      - 'transfer-worker/**'
+      - '.github/workflows/build-transfer-worker.yml'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and publish the separate worker image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          IMAGE="ghcr.io/othienofelix21-max/strima-telegram-transfer-worker:sha-$GITHUB_SHA"
+          docker build -t "$IMAGE" ./transfer-worker
+          docker push "$IMAGE"
