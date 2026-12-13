@@ -4,7 +4,11 @@ alter table strima_admin.movie_transfer_jobs
   add column if not exists tus_upload_url text,
   add column if not exists source_etag text,
   add column if not exists create_inflight boolean not null default false,
-  add column if not exists session_inflight boolean not null default false;
+  add column if not exists session_inflight boolean not null default false,
+  add column if not exists batch_run_id uuid;
+
+alter table strima_admin.movie_transfer_settings
+  add column if not exists current_run_id uuid;
 
 alter table strima_admin.movie_transfer_workers
   add column if not exists connection_ready boolean not null default false;
@@ -45,7 +49,7 @@ begin
   update strima_admin.movie_transfer_jobs set status='needs_review',
     last_error='Provider response was interrupted; review the existing Bunny item before retrying.',
     lease_owner=null,lease_token=null,lease_until=null,updated_at=now()
-  where status in ('claimed','transferring') and lease_until < now()
+  where status in ('claimed','transferring') and lease_until <= now()
     and ((create_inflight and bunny_video_id is null) or session_inflight);
 
   update strima_admin.movie_transfer_jobs j set status='needs_review',
@@ -63,11 +67,22 @@ begin
   if active_count >= cfg.worker_count then return null; end if;
 
   select j.* into job from strima_admin.movie_transfer_jobs j
-  where (j.status in ('queued','retry_wait') and j.available_at<=now())
-     or (j.status in ('claimed','transferring','processing','verifying') and j.lease_until<now())
+  where (cfg.continuous or j.batch_run_id=cfg.current_run_id)
+    and ((j.status in ('queued','retry_wait') and j.available_at<=now())
+      or (j.status in ('claimed','transferring','processing','verifying') and j.lease_until<=now()))
   order by j.priority desc,j.created_at,j.id
   for update skip locked limit 1;
-  if not found then return null; end if;
+  if not found then
+    if not cfg.continuous and cfg.current_run_id is not null and not exists (
+      select 1 from strima_admin.movie_transfer_jobs j
+      where j.batch_run_id=cfg.current_run_id and j.status in
+        ('queued','retry_wait','claimed','transferring','processing','verifying')
+    ) then
+      update strima_admin.movie_transfer_settings set desired_state='stopped',current_run_id=null,
+        updated_at=now() where singleton and current_run_id=cfg.current_run_id;
+    end if;
+    return null;
+  end if;
   update strima_admin.movie_transfer_jobs j set
     status=case when j.status in ('processing','verifying') then j.status else 'claimed' end,
     lease_owner=p_worker_id,lease_token=gen_random_uuid(),lease_until=now()+interval '2 minutes',
@@ -148,10 +163,15 @@ begin
   elsif p_event in ('retry','release','review') then
     update strima_admin.movie_transfer_jobs set
       status=case when p_event='review' or create_inflight or session_inflight then 'needs_review'
-        when p_event='retry' and attempt_count>=5 then 'failed' else 'retry_wait' end,
+        when p_event='retry' and attempt_count>=5 then 'failed'
+        when job.status in ('processing','verifying') then job.status else 'retry_wait' end,
       available_at=case when p_event='release' then now() else now()+interval '2 minutes' end,
       last_error=left(coalesce(p_data->>'message',''),500),
-      lease_owner=null,lease_token=null,lease_until=null,updated_at=now() where id=p_job_id;
+      lease_owner=null,lease_token=null,
+      lease_until=case when p_event <> 'review' and not create_inflight and not session_inflight
+        and not (p_event='retry' and attempt_count>=5) and job.status in ('processing','verifying')
+        then case when p_event='release' then now() else now()+interval '2 minutes' end else null end,
+      updated_at=now() where id=p_job_id;
     update strima_admin.movie_transfer_workers set status='idle',job_id=null,last_heartbeat=now()
       where worker_id=p_worker_id;
   elsif p_event='verified' then
