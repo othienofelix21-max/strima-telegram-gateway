@@ -49,18 +49,13 @@ begin
     and ((create_inflight and bunny_video_id is null) or session_inflight);
 
   update strima_admin.movie_transfer_jobs j set status='needs_review',
-    last_error='The source, Bunny ID, or rights record changed before transfer.',
+    last_error='The source or Bunny ID changed before transfer.',
     lease_owner=null,lease_token=null,lease_until=null,updated_at=now()
   where j.status in ('queued','retry_wait')
     and (not exists (
       select 1 from public.movies m where m.id=j.movie_id
         and m.telegram_channel_id=j.source_channel_id and m.telegram_message_id=j.source_message_id
         and nullif(btrim(m.bunny_stream_video_id),'') is null
-    ) or not exists (
-      select 1 from strima_admin.studio_licenses l where l.id=j.license_id
-        and l.media_kind='movie' and l.media_id=j.movie_id
-        and (l.expires_at is null or l.expires_at>=current_date)
-        and nullif(btrim(l.rights_holder),'') is not null
     ));
 
   select count(*) into active_count from strima_admin.movie_transfer_jobs
