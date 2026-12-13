@@ -177,13 +177,44 @@ class Worker:
             etag = response.headers.get("ETag", "")
             mime = response.headers.get("Content-Type", "video/mp4").split(";")[0]
         if size <= 0 or not etag:
-            raise ReviewRequired("The Telegram source has no stable size or identifier.")
+            # A CDN can omit origin headers on HEAD. Ask for one byte and use
+            # Content-Range, which describes the original file length.
+            async with self.http.get(f"{self.cfg.gateway_url}/movie/{message_id}",
+                                     headers={"Range": "bytes=0-0"}) as response:
+                match = re.fullmatch(r"bytes 0-0/(\d+)", response.headers.get("Content-Range", ""))
+                if response.status != 206 or not match or len(await response.read()) != 1:
+                    raise ReviewRequired("The Telegram source did not provide a reliable file size.")
+                range_size = int(match.group(1))
+                if size > 0 and size != range_size:
+                    raise ReviewRequired("The Telegram source returned inconsistent file sizes.")
+                size = range_size
+                etag = response.headers.get("ETag", "") or etag
+                mime = response.headers.get("Content-Type", mime).split(";")[0]
+        if size <= 0:
+            raise ReviewRequired("The Telegram source has an empty file.")
+        if not etag:
+            # Some CDNs strip ETag. Persist a fingerprint of the beginning and
+            # end of the source and verify it again whenever a job resumes.
+            digest = hashlib.sha256(f"{self.cfg.channel_id}:{message_id}:{size}:".encode())
+            ranges = [(0, min(size, 4096) - 1)]
+            if size > 4096:
+                ranges.append((max(0, size - 4096), size - 1))
+            for start, end in ranges:
+                async with self.http.get(f"{self.cfg.gateway_url}/movie/{message_id}",
+                        headers={"Range": f"bytes={start}-{end}"}) as response:
+                    if response.status != 206 or response.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
+                        raise ReviewRequired("The Telegram source cannot be checked for safe resumption.")
+                    sample = await response.read()
+                    if len(sample) != end - start + 1:
+                        raise ReviewRequired("The Telegram source returned an incomplete identity sample.")
+                    digest.update(sample)
+            etag = "sample-sha256:" + digest.hexdigest()
         return size, etag, mime
 
     async def source_chunk(self, message_id: int, start: int, end: int, size: int, etag: str) -> bytes:
         async with self.http.get(f"{self.cfg.gateway_url}/movie/{message_id}",
                                  headers={"Range": f"bytes={start}-{end}"}) as response:
-            if response.status != 206 or response.headers.get("ETag") != etag:
+            if response.status != 206 or (not etag.startswith("sample-sha256:") and response.headers.get("ETag") != etag):
                 raise ReviewRequired("The Telegram source changed or did not support resuming.")
             if response.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
                 raise ReviewRequired("The Telegram source returned an unexpected byte range.")
