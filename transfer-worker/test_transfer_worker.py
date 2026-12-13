@@ -135,6 +135,20 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(http.calls[-1][2]["headers"]["Upload-Offset"], "4")
         self.assertEqual(http.calls[-1][2]["data"], b"5678")
 
+    async def test_duplicate_check_compares_all_library_titles(self):
+        class ListResponse(FakeResponse):
+            async def json(self):
+                return {"items": [{"title": "EXAMPLE MOVIE VJ JUNIOR"}], "totalItems": 1}
+
+        class ListHTTP(FakeHTTP):
+            def get(self, url, **kwargs):
+                self.calls.append(("GET", url, kwargs))
+                return ListResponse(200)
+
+        http = ListHTTP()
+        self.assertTrue(await Worker(settings(), http).find_possible_duplicate("Example Movie"))
+        self.assertNotIn("search", http.calls[0][2]["params"])
+
 
 if __name__ == "__main__":
     unittest.main()
