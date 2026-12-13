@@ -1,0 +1,140 @@
+import asyncio
+import unittest
+from unittest.mock import AsyncMock
+
+from transfer_worker import Settings, Worker, looks_like_duplicate, safe_tus_url, ReviewRequired
+
+
+def settings():
+    return Settings("https://project.supabase.co", "test-service-key", "test-bunny-key", 719372,
+                    "https://gateway.example", -100123, "vz-test.b-cdn.net")
+
+
+def job(**changes):
+    value = {"id": "job", "lease_token": "lease", "destination_library_id": 719372,
+             "source_channel_id": -100123, "source_message_id": 42,
+             "title": "Example Movie", "status": "claimed",
+             "bunny_video_id": None, "tus_upload_url": None}
+    value.update(changes)
+    return value
+
+
+class HelperTests(unittest.TestCase):
+    def test_duplicate_matching_and_tus_host(self):
+        self.assertTrue(looks_like_duplicate("Example Movie", "EXAMPLE MOVIE :: VJ JUNIOR"))
+        self.assertFalse(looks_like_duplicate("Example Movie", "Different Movie"))
+        self.assertEqual(safe_tus_url("https://video.bunnycdn.com/tusupload", "/tusupload/abc"),
+                         "https://video.bunnycdn.com/tusupload/abc")
+        with self.assertRaises(ReviewRequired):
+            safe_tus_url("https://video.bunnycdn.com/tusupload", "https://evil.example/tusupload/abc")
+
+
+class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.worker = Worker(settings(), None)
+        self.worker.event = AsyncMock(return_value={"desired_state": "running"})
+        self.worker.ensure_running = AsyncMock()
+        self.worker.source_info = AsyncMock(return_value=(8, '"etag"', "video/mp4"))
+        self.worker.find_possible_duplicate = AsyncMock(return_value=False)
+        self.worker.create_video = AsyncMock(return_value="11111111-1111-4111-8111-111111111111")
+        self.worker.create_tus = AsyncMock(return_value="https://video.bunnycdn.com/tusupload/abc")
+        self.worker.tus_offset = AsyncMock(return_value=0)
+        self.worker.source_chunk = AsyncMock(return_value=b"12345678")
+        self.worker.tus_patch = AsyncMock(return_value=8)
+        self.worker.wait_until_ready = AsyncMock()
+
+    async def test_new_upload_records_provider_steps_and_progress(self):
+        await self.worker.process(job(), "worker-1")
+        events = [call.args[2] for call in self.worker.event.await_args_list]
+        self.assertEqual(events, ["source", "begin_creation", "created", "begin_session",
+                                  "session", "progress", "progress", "processing"])
+        self.worker.source_chunk.assert_awaited_once_with(42, 0, 7, 8, '"etag"')
+        self.worker.wait_until_ready.assert_awaited_once()
+
+    async def test_resume_uses_bunny_offset_without_creating_video(self):
+        self.worker.tus_offset.return_value = 4
+        self.worker.source_chunk.return_value = b"5678"
+        await self.worker.process(job(bunny_video_id="11111111-1111-4111-8111-111111111111",
+                                      tus_upload_url="https://video.bunnycdn.com/tusupload/abc"), "worker-1")
+        self.worker.create_video.assert_not_awaited()
+        self.worker.create_tus.assert_not_awaited()
+        self.worker.source_chunk.assert_awaited_once_with(42, 4, 7, 8, '"etag"')
+        self.worker.tus_patch.assert_awaited_once()
+
+    async def test_possible_duplicate_is_sent_for_review(self):
+        self.worker.find_possible_duplicate.return_value = True
+        await self.worker.process(job(), "worker-1")
+        self.worker.create_video.assert_not_awaited()
+        self.assertEqual(self.worker.event.await_args_list[-1].args[2], "review")
+
+    async def test_lost_video_creation_response_is_not_immediately_recreated(self):
+        self.worker.create_video.side_effect = asyncio.TimeoutError()
+        await self.worker.process(job(), "worker-1")
+        events = [call.args[2] for call in self.worker.event.await_args_list]
+        self.assertEqual(events[-2:], ["begin_creation", "retry"])
+        self.worker.create_video.assert_awaited_once()
+
+    async def test_wrong_channel_never_contacts_provider(self):
+        await self.worker.process(job(source_channel_id=-999), "worker-1")
+        self.worker.source_info.assert_not_awaited()
+        self.worker.create_video.assert_not_awaited()
+        self.assertEqual(self.worker.event.await_args_list[-1].args[2], "review")
+
+
+class FakeResponse:
+    def __init__(self, status, headers=None, data=b""):
+        self.status, self.headers, self.data = status, headers or {}, data
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def read(self):
+        return self.data
+
+
+class FakeHTTP:
+    def __init__(self):
+        self.calls = []
+
+    def post(self, url, **kwargs):
+        self.calls.append(("POST", url, kwargs))
+        return FakeResponse(201, {"Location": "/tusupload/fixture"})
+
+    def head(self, url, **kwargs):
+        self.calls.append(("HEAD", url, kwargs))
+        return FakeResponse(200, {"Upload-Offset": "4"})
+
+    def patch(self, url, **kwargs):
+        self.calls.append(("PATCH", url, kwargs))
+        return FakeResponse(204, {"Upload-Offset": "8"})
+
+    def get(self, url, **kwargs):
+        self.calls.append(("GET", url, kwargs))
+        return FakeResponse(206, {"ETag": '"etag"', "Content-Range": "bytes 4-7/8"}, b"5678")
+
+
+class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tus_request_headers_and_resume_offset(self):
+        http = FakeHTTP()
+        worker = Worker(settings(), http)
+        video_id = "11111111-1111-4111-8111-111111111111"
+        url = await worker.create_tus(video_id, "QA movie", "video/mp4", 8)
+        self.assertEqual(url, "https://video.bunnycdn.com/tusupload/fixture")
+        create_headers = http.calls[0][2]["headers"]
+        self.assertEqual(create_headers["Upload-Length"], "8")
+        self.assertEqual(create_headers["Tus-Resumable"], "1.0.0")
+        self.assertEqual(create_headers["LibraryId"], "719372")
+        self.assertEqual(create_headers["VideoId"], video_id)
+        self.assertEqual(len(create_headers["AuthorizationSignature"]), 64)
+        self.assertEqual(await worker.tus_offset(url, video_id, 8), 4)
+        data = await worker.source_chunk(42, 4, 7, 8, '"etag"')
+        self.assertEqual(await worker.tus_patch(url, video_id, 4, data), 8)
+        self.assertEqual(http.calls[-1][2]["headers"]["Upload-Offset"], "4")
+        self.assertEqual(http.calls[-1][2]["data"], b"5678")
+
+
+if __name__ == "__main__":
+    unittest.main()
