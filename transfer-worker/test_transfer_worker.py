@@ -117,6 +117,26 @@ class FakeHTTP:
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_source_without_head_metadata_uses_range_and_fingerprint(self):
+        class HeaderlessHTTP(FakeHTTP):
+            def head(self, url, **kwargs):
+                return FakeResponse(200, {"Content-Length": "0", "Content-Type": "video/mp4"})
+
+            def get(self, url, **kwargs):
+                byte_range = kwargs["headers"]["Range"]
+                if byte_range == "bytes=0-0":
+                    return FakeResponse(206, {"Content-Range": "bytes 0-0/8"}, b"1")
+                if byte_range == "bytes=0-7":
+                    return FakeResponse(206, {"Content-Range": "bytes 0-7/8"}, b"12345678")
+                return FakeResponse(206, {"Content-Range": "bytes 4-7/8"}, b"5678")
+
+        worker = Worker(settings(), HeaderlessHTTP())
+        size, identity, mime = await worker.source_info(42)
+        self.assertEqual(size, 8)
+        self.assertTrue(identity.startswith("sample-sha256:"))
+        self.assertEqual(mime, "video/mp4")
+        self.assertEqual(await worker.source_chunk(42, 4, 7, size, identity), b"5678")
+
     async def test_tus_request_headers_and_resume_offset(self):
         http = FakeHTTP()
         worker = Worker(settings(), http)
