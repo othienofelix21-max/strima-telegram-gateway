@@ -165,7 +165,10 @@ class Worker:
         if len(normalize_title(title)) < 4:
             raise ReviewRequired("Movie title is too short to check for an existing Bunny video.")
         page = 1
-        while page <= 20:
+        # A 20-page cutoff stopped all new uploads once the library exceeded
+        # 2,000 videos. Scan large libraries too, while retaining a hard guard
+        # against a broken provider that never ends pagination.
+        while page <= 1000:
             async with self.http.get(f"{BUNNY}/library/{self.cfg.library_id}/videos",
                     params={"page": page, "itemsPerPage": 100},
                     headers=self.bunny_headers(), allow_redirects=False) as response:
@@ -195,6 +198,8 @@ class Worker:
             # Content-Range, which describes the original file length.
             async with self.http.get(f"{self.cfg.gateway_url}/movie/{message_id}",
                                      headers={"Range": "bytes=0-0"}) as response:
+                if response.status not in (200, 206, 416):
+                    raise RuntimeError("The Telegram source is temporarily unavailable.")
                 match = re.fullmatch(r"bytes 0-0/(\d+)", response.headers.get("Content-Range", ""))
                 if response.status != 206 or not match or len(await response.read()) != 1:
                     raise ReviewRequired("The Telegram source did not provide a reliable file size.")
@@ -216,6 +221,8 @@ class Worker:
             for start, end in ranges:
                 async with self.http.get(f"{self.cfg.gateway_url}/movie/{message_id}",
                         headers={"Range": f"bytes={start}-{end}"}) as response:
+                    if response.status not in (200, 206, 416):
+                        raise RuntimeError("The Telegram source is temporarily unavailable.")
                     if response.status != 206 or response.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
                         raise ReviewRequired("The Telegram source cannot be checked for safe resumption.")
                     sample = await response.read()
@@ -228,6 +235,8 @@ class Worker:
     async def source_chunk(self, message_id: int, start: int, end: int, size: int, etag: str) -> bytes:
         async with self.http.get(f"{self.cfg.gateway_url}/movie/{message_id}",
                                  headers={"Range": f"bytes={start}-{end}"}) as response:
+            if response.status not in (200, 206, 416):
+                raise RuntimeError("The Telegram source is temporarily unavailable.")
             if response.status != 206 or (not etag.startswith("sample-sha256:") and response.headers.get("ETag") != etag):
                 raise ReviewRequired("The Telegram source changed or did not support resuming.")
             if response.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
