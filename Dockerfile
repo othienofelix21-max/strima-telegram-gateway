@@ -24,6 +24,7 @@ COPY series_strict_app.py .
 COPY series_guarded_app.py .
 COPY movie_strict_async_app.py .
 COPY download_app.py .
+COPY hls_download.py .
 
 EXPOSE 80
 
