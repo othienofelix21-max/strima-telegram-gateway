@@ -332,8 +332,9 @@ class Worker:
             await self.event(job, worker_id, "release", {"message": "Paused by owner."})
         except ReviewRequired as error:
             await self.event(job, worker_id, "review", {"message": str(error)})
-        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError, KeyError):
+        except Exception as error:
             # Never record request URLs, credentials, or raw provider responses.
+            LOG.warning("Transfer interrupted (%s); retrying when possible.", type(error).__name__)
             try:
                 await self.event(job, worker_id, "retry", {"message": "Transfer interrupted; retry scheduled."})
             except Exception:
@@ -354,8 +355,8 @@ class Worker:
                     if job:
                         await self.process(job, worker_id)
                         continue
-            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError, KeyError):
-                LOG.warning("Worker connection is unavailable; retrying.")
+            except Exception as error:
+                LOG.warning("Worker connection is unavailable (%s); retrying.", type(error).__name__)
             await asyncio.sleep(IDLE_SECONDS)
 
 
