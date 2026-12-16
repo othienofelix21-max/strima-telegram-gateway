@@ -59,6 +59,20 @@ def safe_tus_url(base: str, location: str) -> str:
     return value
 
 
+def safe_playlist_url(url: str, host: str, video_id: str) -> str:
+    """Only request this library's own playlist, signed or unsigned."""
+    if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", video_id):
+        raise ReviewRequired("Bunny returned an invalid video identifier.")
+    parsed = urlparse(url)
+    video = re.escape(video_id)
+    prefix = rf"(?:bcdn_token=HS256-[A-Za-z0-9_-]+&expires=[0-9]+&token_path=%2F{video}%2F/)?"
+    if (parsed.scheme != "https" or parsed.hostname != host or parsed.port not in (None, 443)
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or not re.fullmatch(rf"/{prefix}{video}/playlist[.]m3u8", parsed.path, re.IGNORECASE)):
+        raise ReviewRequired("The Bunny playlist address is not valid for this upload.")
+    return url
+
+
 @dataclass(frozen=True)
 class Settings:
     supabase_url: str
@@ -275,8 +289,16 @@ class Worker:
                 video = await response.json()
             state = video.get("status")
             if state == 4:
-                playlist = f"https://{self.cfg.playback_host}/{video_id}/playlist.m3u8"
-                async with self.http.get(playlist, headers={"Range": "bytes=0-4095"}) as response:
+                resolved = await self.rpc("strima_transfer_worker_playback_url", {
+                    "p_job_id": job["id"], "p_worker_id": worker_id,
+                    "p_lease_token": job["lease_token"]
+                })
+                playlist = resolved.get("playback_url") if isinstance(resolved, dict) else None
+                if not isinstance(playlist, str):
+                    raise RuntimeError("Could not get the Bunny playback address.")
+                playlist = safe_playlist_url(playlist, self.cfg.playback_host, video_id)
+                async with self.http.get(playlist, headers={"Range": "bytes=0-4095"},
+                                         allow_redirects=False) as response:
                     if response.status not in (200, 206):
                         raise RuntimeError("Bunny playback is not ready yet.")
                     content = await response.content.read(4096)
