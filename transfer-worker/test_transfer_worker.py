@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock
 
-from transfer_worker import Settings, Worker, looks_like_duplicate, safe_tus_url, ReviewRequired
+from transfer_worker import Settings, Worker, looks_like_duplicate, safe_tus_url, safe_playlist_url, ReviewRequired
 
 
 def settings():
@@ -27,6 +27,19 @@ class HelperTests(unittest.TestCase):
                          "https://video.bunnycdn.com/tusupload/abc")
         with self.assertRaises(ReviewRequired):
             safe_tus_url("https://video.bunnycdn.com/tusupload", "https://evil.example/tusupload/abc")
+
+    def test_playlist_accepts_only_our_video_on_our_host(self):
+        video = "11111111-1111-4111-8111-111111111111"
+        host = "vz-test.b-cdn.net"
+        plain = f"https://{host}/{video}/playlist.m3u8"
+        signed = (f"https://{host}/bcdn_token=HS256-example&expires=123"
+                  f"&token_path=%2F{video}%2F/{video}/playlist.m3u8")
+        self.assertEqual(safe_playlist_url(plain, host, video), plain)
+        self.assertEqual(safe_playlist_url(signed, host, video), signed)
+        for bad in (plain.replace(host, "evil.example"), plain + "?redirect=elsewhere",
+                    plain.replace(video, "22222222-2222-4222-8222-222222222222")):
+            with self.assertRaises(ReviewRequired):
+                safe_playlist_url(bad, host, video)
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -80,6 +93,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.worker.create_video.assert_not_awaited()
         self.assertEqual(self.worker.event.await_args_list[-1].args[2], "review")
 
+    async def test_unexpected_io_error_is_scheduled_for_retry(self):
+        self.worker.source_info.side_effect = OSError('unexpected temporary IO error')
+        await self.worker.process(job(), 'worker-1')
+        self.assertEqual(self.worker.event.await_args_list[-1].args[2], 'retry')
+        self.worker.create_video.assert_not_awaited()
+
 
 class FakeResponse:
     def __init__(self, status, headers=None, data=b""):
@@ -117,6 +136,37 @@ class FakeHTTP:
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ready_video_uses_worker_signed_playlist(self):
+        class VideoResponse(FakeResponse):
+            async def json(self):
+                return {"status": 4}
+
+        class PlaylistContent:
+            async def read(self, _length):
+                return b"#EXTM3U\n#EXT-X-STREAM-INF"
+
+        class ReadyHTTP(FakeHTTP):
+            def get(self, url, **kwargs):
+                self.calls.append(("GET", url, kwargs))
+                if url.startswith("https://video.bunnycdn.com/"):
+                    return VideoResponse(200)
+                result = FakeResponse(206)
+                result.content = PlaylistContent()
+                return result
+
+        video = "11111111-1111-4111-8111-111111111111"
+        signed = (f"https://vz-test.b-cdn.net/bcdn_token=HS256-example&expires=123"
+                  f"&token_path=%2F{video}%2F/{video}/playlist.m3u8")
+        http = ReadyHTTP()
+        worker = Worker(settings(), http)
+        worker.ensure_running = AsyncMock()
+        worker.event = AsyncMock()
+        worker.rpc = AsyncMock(return_value={"playback_url": signed})
+        await worker.wait_until_ready(job(), "worker-1", video)
+        self.assertEqual(http.calls[-1][1], signed)
+        self.assertFalse(http.calls[-1][2]["allow_redirects"])
+        self.assertEqual(worker.event.await_args_list[-1].args[2], "verified")
+
     async def test_source_without_head_metadata_uses_range_and_fingerprint(self):
         class HeaderlessHTTP(FakeHTTP):
             def head(self, url, **kwargs):
