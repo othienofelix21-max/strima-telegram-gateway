@@ -99,6 +99,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.worker.event.await_args_list[-1].args[2], 'retry')
         self.worker.create_video.assert_not_awaited()
 
+    async def test_temporary_source_error_is_scheduled_for_retry(self):
+        self.worker.source_chunk.side_effect = RuntimeError('temporary gateway outage')
+        await self.worker.process(job(bunny_video_id='11111111-1111-4111-8111-111111111111',
+                                      tus_upload_url='https://video.bunnycdn.com/tusupload/abc'), 'worker-1')
+        self.assertEqual(self.worker.event.await_args_list[-1].args[2], 'retry')
+
 
 class FakeResponse:
     def __init__(self, status, headers=None, data=b""):
@@ -136,6 +142,34 @@ class FakeHTTP:
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_temporary_gateway_response_is_retryable(self):
+        class UnavailableHTTP(FakeHTTP):
+            def get(self, url, **kwargs):
+                return FakeResponse(503)
+
+        worker = Worker(settings(), UnavailableHTTP())
+        with self.assertRaises(RuntimeError):
+            await worker.source_chunk(42, 4, 7, 8, '"etag"')
+
+    async def test_duplicate_scan_reaches_beyond_2000_videos(self):
+        class PageResponse(FakeResponse):
+            def __init__(self, page):
+                super().__init__(200)
+                self.page = page
+
+            async def json(self):
+                title = 'Example Movie VJ Junior' if self.page == 21 else 'Other Title'
+                return {'items': [{'title': title}], 'totalItems': 2100}
+
+        class PagedHTTP(FakeHTTP):
+            def get(self, url, **kwargs):
+                self.calls.append(('GET', url, kwargs))
+                return PageResponse(kwargs['params']['page'])
+
+        http = PagedHTTP()
+        self.assertTrue(await Worker(settings(), http).find_possible_duplicate('Example Movie'))
+        self.assertEqual(len(http.calls), 21)
+
     async def test_ready_video_uses_worker_signed_playlist(self):
         class VideoResponse(FakeResponse):
             async def json(self):
