@@ -17,11 +17,14 @@ spec=importlib.util.spec_from_file_location('hls_download',Path(__file__).with_n
 hls=importlib.util.module_from_spec(spec);spec.loader.exec_module(hls)
 
 class HLSTest(unittest.TestCase):
-    def test_only_exact_rav_playlist_is_accepted(self):
+    def test_only_approved_bunny_playlists_are_accepted(self):
         good='https://vz-c52e2f69-1c6.b-cdn.net/16a64db7-2f95-4d9c-a6d1-3f5ca6127a43/playlist.m3u8'
-        self.assertEqual(hls._rav_playlist(good),good)
-        for bad in [good+'?key=1',good.replace('https://','http://'),good.replace('vz-c52e2f69-1c6.b-cdn.net','127.0.0.1'),good.replace('playlist.m3u8','video.mp4'),good.replace('/playlist','/../playlist')]:
-            self.assertIsNone(hls._rav_playlist(bad),bad)
+        self.assertEqual(hls._approved_playlist(good),good)
+        other=good.replace('vz-c52e2f69-1c6','vz-9f5ac1de-75e')
+        custom='https://othienofelixmovies.b-cdn.net/movies/a-fall-from-grace-vj-junior/playlist.m3u8'
+        for approved in [other,custom]: self.assertEqual(hls._approved_playlist(approved),approved)
+        for bad in [good+'?key=1',good.replace('https://','http://'),good.replace('vz-c52e2f69-1c6.b-cdn.net','127.0.0.1'),good.replace('playlist.m3u8','video.mp4'),good.replace('/playlist','/../playlist'),custom.replace('/movies/','/private/'),custom.replace('othienofelixmovies.b-cdn.net','evil.example')]:
+            self.assertIsNone(hls._approved_playlist(bad),bad)
 
     def test_remux_and_download_route(self):
         with tempfile.TemporaryDirectory() as tmp:

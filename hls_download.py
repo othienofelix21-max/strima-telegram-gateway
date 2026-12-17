@@ -6,6 +6,7 @@ by the requester. No persistent second copy of the movie is written by this rout
 import asyncio
 import json
 import logging
+import os
 import re
 import urllib.parse
 import urllib.request
@@ -15,17 +16,24 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 _LOG = logging.getLogger("strima.hls_download")
-_RAV_HOST = "vz-c52e2f69-1c6.b-cdn.net"
-_RAV_PATH = re.compile(r"^/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/playlist[.]m3u8$")
-_CONCURRENT_DOWNLOADS = asyncio.Semaphore(2)
+_STREAM_HOSTS = {"vz-c52e2f69-1c6.b-cdn.net", "vz-9f5ac1de-75e.b-cdn.net"}
+_STREAM_PATH = re.compile(r"^/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/playlist[.]m3u8$")
+_CUSTOM_HOST = "othienofelixmovies.b-cdn.net"
+_CUSTOM_PATH = re.compile(r"^/movies/[a-zA-Z0-9][a-zA-Z0-9_-]{0,119}/playlist[.]m3u8$")
+try:
+    _DOWNLOAD_LIMIT = min(16, max(1, int(os.getenv("HLS_DOWNLOAD_CONCURRENCY", "8"))))
+except ValueError:
+    _DOWNLOAD_LIMIT = 8
+_CONCURRENT_DOWNLOADS = asyncio.Semaphore(_DOWNLOAD_LIMIT)
 
 
-def _rav_playlist(value):
+def _approved_playlist(value):
     try:
         parsed = urllib.parse.urlsplit(value or "")
-        if (parsed.scheme != "https" or parsed.hostname != _RAV_HOST or parsed.port not in (None, 443)
-                or parsed.username or parsed.password or parsed.query or parsed.fragment
-                or not _RAV_PATH.fullmatch(parsed.path)):
+        known_stream = parsed.hostname in _STREAM_HOSTS and _STREAM_PATH.fullmatch(parsed.path)
+        known_custom = parsed.hostname == _CUSTOM_HOST and _CUSTOM_PATH.fullmatch(parsed.path)
+        if (parsed.scheme != "https" or not (known_stream or known_custom) or parsed.port not in (None, 443)
+                or parsed.username or parsed.password or parsed.query or parsed.fragment):
             return None
     except ValueError:
         return None
@@ -71,7 +79,7 @@ def _lookup_source(base, kind, media_id):
                                                 "series_id": f"eq.{series_id}",
                                                 "status": "eq.published", "limit": "1"}):
             raise HTTPException(404, "Download unavailable")
-    source = _rav_playlist(row.get("playback_url"))
+    source = _approved_playlist(row.get("playback_url"))
     if not source:
         raise HTTPException(404, "Selected Bunny playlist unavailable")
     return source, str(row.get("title") or "STRIMA video")
