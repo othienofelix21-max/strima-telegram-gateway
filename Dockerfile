@@ -1,4 +1,3 @@
-# Preserve the exact currently deployed gateway runtime and add the HLS route.
-FROM ghcr.io/othienofelix21-max/strima-telegram-gateway:sha-5d2dd65fa1b8b95d6b2bbde4e1a26761ade4972c
+FROM ghcr.io/othienofelix21-max/strima-telegram-gateway:hls-download-aa615c24724ccad2f379badb4a79f4ce583cf34a
 COPY download_app.py /app/download_app.py
-COPY hls_download.py /app/hls_download.py
+COPY telegram_inventory.py /app/telegram_inventory.py
