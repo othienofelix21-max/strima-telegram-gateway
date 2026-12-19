@@ -49,8 +49,13 @@ def install_transfer_source(app, base):
         if not re.fullmatch(r'[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+', mime):
             mime = 'application/octet-stream'
         headers = {'Content-Type': mime, 'Content-Length': str(end-start+1),
-                   'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-store',
-                   'ETag': f'"tg-{channel_id}-{message_id}-{size}"'}
+                   'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-store'}
+        # Telegram can replace a post's media without changing the post ID or
+        # byte length. Bind resume identity to the document when available.
+        # Without a document ID the worker fingerprints the first/last bytes.
+        document_id = getattr(getattr(message, 'document', None), 'id', None)
+        if isinstance(document_id, int) and document_id > 0:
+            headers['ETag'] = f'"tg-{channel_id}-{message_id}-{document_id}-{size}"'
         if partial:
             headers['Content-Range'] = f'bytes {start}-{end}/{size}'
         status = 206 if partial else 200
