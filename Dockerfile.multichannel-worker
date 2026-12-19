@@ -1,0 +1,2 @@
+FROM ghcr.io/othienofelix21-max/strima-telegram-gateway:transfer-worker-260129ffcefd8aec6cdcbdc917d9ed53a91b4f1a
+COPY multichannel_worker.py /app/transfer_worker.py

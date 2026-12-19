@@ -1,0 +1,3 @@
+FROM ghcr.io/othienofelix21-max/strima-telegram-gateway:inventory-407f053a3d076da548d3a9973bbd219032eb084c
+COPY download_app.py /app/download_app.py
+COPY transfer_source.py /app/transfer_source.py

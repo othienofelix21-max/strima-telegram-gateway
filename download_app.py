@@ -360,3 +360,7 @@ register_hls_downloads(app, base)
 # Private, metadata-only Telegram channel inventory.
 from telegram_inventory import install_inventory
 install_inventory(app, base)
+
+
+from transfer_source import install_transfer_source
+install_transfer_source(app, base)
