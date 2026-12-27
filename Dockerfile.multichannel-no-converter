@@ -1,0 +1,3 @@
+FROM ghcr.io/othienofelix21-max/strima-telegram-gateway:multichannel-gateway-02ae61eaea6a94904af847dc13f99b56e3ddb489
+COPY download_app.py /app/download_app.py
+RUN rm -f /app/hls_download.py
