@@ -352,6 +352,3 @@ async def movie_preview(movie_id: UUID):
         "X-Content-Type-Options": "nosniff",
     })
 
-
-from hls_download import register_hls_downloads
-register_hls_downloads(app, base)
