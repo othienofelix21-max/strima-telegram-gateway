@@ -469,3 +469,93 @@ async def _with_transfers(instance):
 
 
 app.router.lifespan_context = _with_transfers
+
+# One Telegram connection per gateway. Fail closed if renewals stop.
+import uuid
+import time
+from contextlib import AsyncExitStack
+
+_guarded_life = app.router.lifespan_context
+
+
+async def _guard_call(holder, release=False):
+    from telegram_inventory import _rpc
+    return await asyncio.wait_for(_rpc(base, "strima_gateway_guard",
+        p_holder=holder, p_release=release), timeout=8)
+
+
+async def _renew_guard(holder, start):
+    while True:
+        await asyncio.sleep(12)
+        sent = time.monotonic()
+        try:
+            if not await _guard_call(holder):
+                os._exit(75)
+            start = sent
+        except Exception:
+            if time.monotonic() - start >= 40:
+                os._exit(75)
+
+
+@asynccontextmanager
+async def _exclusive_gateway(instance):
+    holder = str(uuid.uuid4())
+    while True:
+        started = time.monotonic()
+        try:
+            if await _guard_call(holder):
+                break
+        except Exception as exc:
+            _transfer_log.warning("Gateway lock unavailable: %s", type(exc).__name__)
+        await asyncio.sleep(6)
+    guard = asyncio.create_task(_renew_guard(holder, started))
+    try:
+        async with AsyncExitStack() as stack:
+            try:
+                await stack.enter_async_context(_guarded_life(instance))
+            except Exception as exc:
+                if type(exc).__name__ not in ("AuthKeyDuplicatedError","SessionRevokedError","AuthKeyUnregisteredError") and "TG_SESSION_STRING is not authorized" not in str(exc):
+                    raise
+                await base.client.disconnect()
+                _transfer_log.error("Telegram session invalid. Use the private Bunny console recovery command.")
+            yield
+    finally:
+        await base.client.disconnect()
+        guard.cancel()
+        with suppress(asyncio.CancelledError):
+            await guard
+        with suppress(Exception):
+            await _guard_call(holder, True)
+
+
+app.router.lifespan_context = _exclusive_gateway
+
+
+async def recover_account():
+    """Interactive only. Never expose login via HTTP or application logs."""
+    import getpass
+    import sys
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.errors import SessionPasswordNeededError
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise RuntimeError("Private interactive terminal required")
+    client = TelegramClient(StringSession(), base.TG_API_ID, base.TG_API_HASH)
+    try:
+        await client.connect()
+        phone = getpass.getpass("Telegram phone with country code (hidden): ").strip()
+        sent = await client.send_code_request(phone)
+        try:
+            await client.sign_in(phone=phone, code=getpass.getpass("Telegram code (hidden): ").strip(), phone_code_hash=sent.phone_code_hash)
+        except SessionPasswordNeededError:
+            await client.sign_in(password=getpass.getpass("Telegram two-step password (hidden): "))
+        if (await client.get_me()).id != 5956979931:
+            await client.log_out()
+            raise RuntimeError("Different Telegram account. Sign in with the existing gateway account.")
+        session = client.session.save()
+    finally:
+        await client.disconnect()
+    print("Private TG_SESSION_STRING for Bunny only. Never share this value.")
+    print(session)
+    input("Copy the whole value, then press Enter to clear the screen.")
+    print("\033[2J\033[3J\033[H", end="", flush=True)
