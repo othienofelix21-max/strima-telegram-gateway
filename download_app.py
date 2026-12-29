@@ -363,3 +363,109 @@ install_inventory(app, base)
 
 from transfer_source import install_transfer_source
 install_transfer_source(app, base)
+
+# Studio channel transfers share the scanner's single authorized session.
+from contextlib import asynccontextmanager, suppress
+import logging
+
+_storage = {-1003386868177, -1004334650386, -1006071723051}
+_documents = {}
+_transfer_log = logging.getLogger("strima.channel")
+
+
+async def _destination_index(client, dst):
+    # Commit the cursor only after a complete read. Never accept a partial index.
+    cursor, known = _documents.get(dst, (0, {}))
+    newest = cursor
+    async for item in client.iter_messages(dst, min_id=cursor, wait_time=1):
+        newest = max(newest, item.id)
+        if item.document:
+            known[item.document.id] = item.id
+    _documents[dst] = newest, known
+    return known
+
+
+async def _deliver(client, job):
+    src, dst = int(job["src"]), int(job["dst"])
+    if src in _storage or dst not in _storage or job["mode"] not in ("copy", "forward"):
+        return dict(state="failed", pause=True, note="Invalid transfer route")
+    sending = False
+    try:
+        origin = await client.get_entity(src)
+        target = await client.get_entity(dst)
+        if getattr(origin, "noforwards", False):
+            return dict(state="failed", pause=True, note="Source restricts forwarding")
+        if not (getattr(target, "creator", False) or
+                getattr(getattr(target, "admin_rights", None), "post_messages", False)):
+            return dict(state="failed", pause=True, note="Account needs posting rights in destination")
+        msg = await client.get_messages(origin, ids=int(job["msg"]))
+        if not msg or not msg.document or not base.is_video_file(msg.file, msg):
+            return dict(state="failed", note="Source video unavailable")
+        if getattr(msg, "noforwards", False):
+            return dict(state="failed", note="Protected post")
+        known = await _destination_index(client, dst)
+        existing = known.get(msg.document.id)
+        if existing:
+            found = await client.get_messages(target, ids=existing)
+            if found and found.document and found.document.id == msg.document.id:
+                return dict(state="sent", posted=existing, note="Already in destination, skipped duplicate")
+        sending = True
+        if job["mode"] == "forward":
+            result = await client.forward_messages(target, msg, silent=True)
+        else:
+            result = await client.send_file(target, msg.document, silent=True,
+                caption=job.get("caption") or msg.message or "", parse_mode=None,
+                formatting_entities=None if job.get("caption") else msg.entities)
+        known[msg.document.id] = result.id
+        return dict(state="sent", posted=result.id)
+    except Exception as exc:
+        code = type(exc).__name__
+        if code in ("FloodWaitError", "SlowModeWaitError"):
+            return dict(state="retry", wait=int(exc.seconds)+2, note=code)
+        if code in ("ChatForwardsRestrictedError","ChatWriteForbiddenError","ChannelPrivateError","UserBannedInChannelError","ChatAdminRequiredError","ValueError"):
+            return dict(state="failed", pause=True, note=code)
+        return dict(state="review" if sending else "retry", wait=60, note=code)
+
+
+async def _account_loop():
+    from telegram_inventory import _rpc
+    while True:
+        delay = 12
+        try:
+            if base.client.is_connected() and not await base.client.is_bot():
+                job = await _rpc(base, "strima_account_transfer")
+                if job:
+                    try:
+                        outcome = await asyncio.wait_for(_deliver(base.client, job), 70)
+                    except asyncio.TimeoutError:
+                        outcome = dict(state="review", note="Timeout. Check destination before resending")
+                    for attempt in range(3):
+                        try:
+                            await _rpc(base, "strima_account_transfer", p_ticket=job["ticket"], p_result=outcome)
+                            break
+                        except Exception:
+                            if attempt == 2:
+                                raise
+                            await asyncio.sleep(2)
+                    delay = max(10, outcome.get("wait", 0))
+        except Exception as exc:
+            _transfer_log.warning("Account queue: %s", type(exc).__name__)
+        await asyncio.sleep(delay)
+
+
+_before_transfers = app.router.lifespan_context
+
+
+@asynccontextmanager
+async def _with_transfers(instance):
+    async with _before_transfers(instance):
+        task = asyncio.create_task(_account_loop())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+app.router.lifespan_context = _with_transfers
