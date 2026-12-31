@@ -1,0 +1,26 @@
+name: Test and package independent Telegram delivery
+on:
+  push:
+    branches: [codex/independent-channel-delivery]
+    paths: [channel_gateway.py, test_channel_gateway.py, channel-gateway.Dockerfile, .github/workflows/channel-gateway.yml]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -f channel-gateway.Dockerfile -t gateway:test .
+      - run: docker run --rm --network none -v "$PWD/test_channel_gateway.py:/srv/test_channel_gateway.py:ro" gateway:test python -m unittest -v test_channel_gateway
+      - name: Publish by commit only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:channels-$GITHUB_SHA"
+          docker tag gateway:test "$IMAGE"
+          docker push "$IMAGE"
