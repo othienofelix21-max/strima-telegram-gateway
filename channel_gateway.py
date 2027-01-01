@@ -9,6 +9,7 @@ import time
 from urllib.parse import quote
 
 import httpx
+from sign_in import load_session
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -46,7 +47,14 @@ class Media:
     name: str
 
 class Telegram:
+    client = None
+    ready = False
+
     async def connect(self):
+        session = load_session(os.environ)
+        if session is None:
+            # Sign-in is only possible in the operator's private console.
+            return
         from telethon import TelegramClient, utils
         from telethon.sessions import StringSession
         channels = json.loads(os.environ["STRIMA_CHANNELS"])
@@ -54,8 +62,8 @@ class Telegram:
             not all(isinstance(v,int) and v < 0 for v in channels.values()) or
             len(set(channels.values())) != len(channels)):
             raise ValueError("Invalid channel configuration")
-        self.client = TelegramClient(StringSession(os.environ["TELEGRAM_SESSION"]),
-                                     int(os.environ["TELEGRAM_API_ID"]), os.environ["TELEGRAM_API_HASH"],
+        self.client = TelegramClient(StringSession(session),
+                                     int(os.environ["TELEGRAM_API_ID"]), os.environ["TELEGRAM_API_HASH"].strip(),
                                      receive_updates=False, flood_sleep_threshold=3, request_retries=2)
         await self.client.connect()
         if not await self.client.is_user_authorized():
@@ -75,10 +83,13 @@ class Telegram:
             raise ValueError("Invalid project endpoint")
         self.api = httpx.AsyncClient(base_url=api, timeout=8, headers={"apikey":os.environ["STRIMA_PUBLISHABLE_KEY"]})
 
+        self.ready = True
+
     async def close(self):
+        self.ready = False
         if hasattr(self, "api"):
             await self.api.aclose()
-        if hasattr(self, "client"):
+        if self.client is not None:
             await self.client.disconnect()
 
     async def authorize(self, path, expires, token):
@@ -140,9 +151,13 @@ def create_app(store):
     app.add_middleware(CORSMiddleware, allow_origins=["*"],allow_methods=["GET","HEAD"],
                        allow_headers=["Range","If-Range"],expose_headers=["Content-Range","ETag","Content-Length","Content-Disposition","X-Strima-Source"])
 
+    @app.get("/live")
+    async def live():
+        return Response(status_code=204,headers=NO_CACHE)
+
     @app.get("/health")
     async def health():
-        return Response(status_code=204 if store.client.is_connected() else 503,headers=NO_CACHE)
+        return Response(status_code=204 if getattr(store,"ready",False) and store.client.is_connected() else 503,headers=NO_CACHE)
 
     @app.api_route("/v2/{kind}/{alias}/{message}",methods=["GET","HEAD"])
     async def serve(kind:str,alias:str,message:str,request:Request):
@@ -154,6 +169,8 @@ def create_app(store):
         if (len(q.multi_items())!=2 or not re.fullmatch(r"[0-9a-f]{64}",token)
             or not re.fullmatch("[0-9]{10}",ex) or not time.time() < int(ex) <= time.time()+21660):
             raise HTTPException(403,"Authorization required",headers=NO_CACHE)
+        if not getattr(store, "ready", True):
+            raise HTTPException(503,"Source unavailable",headers=NO_CACHE)
         try:
             grant = await store.authorize(path,int(ex),token)
             if (not isinstance(grant,dict) or alias not in store.channels or

@@ -73,3 +73,33 @@ class Tests(unittest.TestCase):
         with patch("channel_gateway.asyncio.sleep",new=AsyncMock()), self.assertRaises(Exception) as error:
             self.c.get(self.path+self.q)
         self.assertIn("File changed",repr(error.exception))
+
+class SetupTests(unittest.TestCase):
+    def test_private_config(self):
+        from sign_in import box_for, load_session
+        settings={"TELEGRAM_API_ID":"998877","TELEGRAM_API_HASH":"a1"*16}
+        self.assertIsNone(load_session(settings))
+        self.assertIsNone(load_session({"TELEGRAM_SESSION":"do-not-use"}))
+        settings["STRIMA_SESSION_BOX"]=box_for("998877","a1"*16).encrypt(b"test-only").decode()
+        self.assertEqual(load_session(settings),"test-only")
+        for changes in [dict(TELEGRAM_API_ID="22"),dict(TELEGRAM_API_HASH="b1"*16),dict(STRIMA_SESSION_BOX="broken")]:
+            with self.assertRaisesRegex(RuntimeError, "private Telegram"):
+                load_session({**settings,**changes})
+
+    def test_waiting_for_owner(self):
+        from channel_gateway import Telegram
+        with patch.dict("os.environ", {}, clear=True), TestClient(create_app(Telegram())) as c:
+            self.assertEqual(c.get('/live').status_code,204)
+            self.assertEqual(c.get('/health').status_code,503)
+            q="?token="+"0"*64+"&expires="+str(int(time.time())+90)
+            self.assertEqual(c.get('/v2/download/originals/3'+q).status_code,503)
+            for url in ['/','/sign_in','/login','/session','/docs','/openapi.json','/sign_in.py']:
+                self.assertEqual(c.get(url).status_code,404)
+                self.assertEqual(c.post(url).status_code,404)
+
+    def test_no_login_from_pipeline(self):
+        import asyncio
+        from sign_in import login
+        with patch("sys.stdin.isatty",return_value=False):
+            with self.assertRaisesRegex(RuntimeError,"private interactive"):
+                asyncio.run(login())

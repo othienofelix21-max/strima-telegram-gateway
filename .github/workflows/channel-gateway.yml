@@ -2,7 +2,7 @@ name: Test and package independent Telegram delivery
 on:
   push:
     branches: [codex/independent-channel-delivery]
-    paths: [channel_gateway.py, test_channel_gateway.py, channel-gateway.Dockerfile, .github/workflows/channel-gateway.yml]
+    paths: [channel_gateway.py, sign_in.py, test_channel_gateway.py, channel-gateway.Dockerfile, .github/workflows/channel-gateway.yml]
 permissions:
   contents: read
   packages: write
