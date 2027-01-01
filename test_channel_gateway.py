@@ -38,9 +38,22 @@ class Tests(unittest.TestCase):
             r=self.c.get(self.path+self.q,headers={"Range":"bytes="+span})
             self.assertEqual(r.status_code,206)
             self.assertEqual(r.content,DATA[start:stop])
+            self.assertEqual(r.headers["X-Strima-File"],r.headers["ETag"])
             self.assertEqual(r.headers["Content-Range"],f"bytes {start}-{stop-1}/{len(DATA)}")
             self.assertTrue(r.headers["Content-Disposition"].startswith("attachment"))
             self.assertIn("no-store",r.headers["Cache-Control"])
+    def test_origin_identity_for_sliced_playback_and_download(self):
+        first=self.c.get("/v2/movie/originals/3"+self.q,headers={"Range":"bytes=0-31","Origin":"https://example.org"})
+        identity=first.headers["X-Strima-File"]
+        self.assertEqual(identity,f'"originals-3-9-{len(DATA)}"')
+        self.assertIn("X-Strima-File",first.headers["Access-Control-Expose-Headers"])
+        last=self.c.get(self.path+self.q,headers={"Range":"bytes=-32","If-Range":identity})
+        self.assertEqual(last.status_code,206)
+        self.assertEqual(last.headers["X-Strima-File"],identity)
+        self.assertEqual(last.content,DATA[-32:])
+        self.s.etag=identity
+        self.s.replace=True
+        self.assertEqual(self.c.get(self.path+self.q,headers={"Range":"bytes=1-20"}).status_code,409)
     def test_bad(self):
         for span in ("-","-0","9-1","1-2,3-4","99999999-","a-b"):
             self.assertEqual(self.c.get(self.path+self.q,headers={"Range":"bytes="+span}).status_code,416)

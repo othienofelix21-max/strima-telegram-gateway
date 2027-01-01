@@ -149,7 +149,7 @@ def create_app(store):
             await store.close()
     app = FastAPI(lifespan=life, docs_url=None,redoc_url=None,openapi_url=None)
     app.add_middleware(CORSMiddleware, allow_origins=["*"],allow_methods=["GET","HEAD"],
-                       allow_headers=["Range","If-Range"],expose_headers=["Content-Range","ETag","Content-Length","Content-Disposition","X-Strima-Source"])
+                       allow_headers=["Range","If-Range"],expose_headers=["Content-Range","ETag","Content-Length","Content-Disposition","X-Strima-Source","X-Strima-File"])
 
     @app.get("/live")
     async def live():
@@ -192,7 +192,10 @@ def create_app(store):
         start,end,partial=byte_range(request.headers.get("range"),media.size)
         name=re.sub(r"[\x00-\x1f\x7f/\\]", "_", media.name)[:220]
         disposition="attachment" if kind=="download" else "inline"
+        # Large-object delivery removes ETag on a sliced response. Forward
+        # the same origin file version independently for the Studio verifier.
         headers={**NO_CACHE,"Content-Type":media.mime,"Accept-Ranges":"bytes","ETag":etag,
+            "X-Strima-File":etag,
             "Content-Length":str(end-start+1),"X-Strima-Source":alias,
             "Content-Disposition":disposition+"; filename*=UTF-8''"+quote(name,safe="")}
         if partial:
